@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "antigravity-context-kit-host": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/sidecars/panel/mcp-entry.mjs"],
+      "env": {
+        "USAGE_MONITOR_PLUGIN_DATA": "${PLUGIN_DATA}"
+      }
+    },
+    "antigravity-context-kit-handoff": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/src/mcp-server.mjs"],
+      "env": {
+        "PLUGIN_ROOT": "${PLUGIN_ROOT}",
+        "PLUGIN_DATA": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

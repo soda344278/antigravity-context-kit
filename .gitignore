@@ -1,0 +1,8 @@
+.data/
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
+/test/.hook-*/
+/test/.mcp-*/
+/test/.telemetry-*/

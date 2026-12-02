@@ -1,0 +1,13 @@
+{
+  "name": "antigravity-context-kit",
+  "displayName": "Antigravity Context Kit",
+  "version": "1.0.0",
+  "description": "在 Antigravity 中监控用量与生成速度，并在上下文用量达到 85% 时自动交接会话。",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/soda344278/antigravity-context-kit",
+  "suggestedPrompts": [
+    "查看当前上下文用量和交接状态",
+    "将上下文交接切换为确认模式",
+    "整理当前任务并创建续接会话"
+  ]
+}
