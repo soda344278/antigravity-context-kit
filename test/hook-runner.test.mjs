@@ -31,10 +31,10 @@ function planner(step_index, input_tokens, model) {
   return { type: 'PLANNER_RESPONSE', step_index, input_tokens, model };
 }
 
-function injected(result, markdown) {
-  assert.equal(result.injectSteps.length, 1);
-  const { systemMessage, metadata } = result.injectSteps[0].systemMessage;
-  assert.equal(metadata.user_markdown, `Context Handoff · ${markdown}`);
+function injected(result, usage) {
+  const systemMessage = result.injectSteps?.[0]?.systemMessage?.systemMessage;
+  assert.deepEqual(result, { injectSteps: [{ systemMessage: { systemMessage } }] });
+  assert.ok(systemMessage.includes(usage));
   return systemMessage;
 }
 
@@ -71,6 +71,32 @@ test('uses Stop only for idle handoff and respects continuation and termination 
   assert.equal(result.decision, 'continue');
   assert.match(result.reason, /90\.0%.*Follow the context-handoff skill now/);
   assert.deepEqual(f.run(stop), {});
+});
+
+test('falls back once on idle Stop after an invocation handoff request', t => {
+  const f = fixture(t);
+  const stop = { hookEventName: 'Stop', terminationReason: 'NO_TOOL_CALL' };
+  f.append(planner(1, 85));
+  assert.match(injected(f.run(), '85.0% (85/100 tokens)'), /create a continuation/);
+  assert.deepEqual(f.run({ hookEventName: 'PostInvocation' }), {});
+  assert.equal(f.state().invocationRequestedMode, 'auto');
+  assert.equal(f.state().stopRequestedMode, undefined);
+  const result = f.run(stop);
+  assert.equal(result.decision, 'continue');
+  assert.match(result.reason, /85\.0%.*create a continuation/);
+  assert.equal(f.state().stopRequestedMode, 'auto');
+  assert.equal(f.state().requestedMode, 'auto');
+  f.append(planner(2, 90));
+  assert.deepEqual(f.run(stop), {});
+  assert.deepEqual(f.run(), {});
+
+  f.append(planner(3, 80));
+  assert.deepEqual(f.run(stop), {});
+  assert.equal(f.state().invocationRequestedMode, null);
+  assert.equal(f.state().stopRequestedMode, null);
+  f.append(planner(4, 90));
+  assert.equal(f.run(stop).decision, 'continue');
+  assert.match(injected(f.run(), '90.0% (90/100 tokens)'), /create a continuation/);
 });
 
 test('supports auto, confirm, and off, and rearms when usage drops', t => {
@@ -144,6 +170,7 @@ test('does not request a handoff at the chain limit or if a handoff already exis
   updateConfig(f.dataDir, { maxChainDepth: 3 });
   writeJson(handoffPath(f.dataDir, conversationId), { status: 'pending' });
   assert.deepEqual(f.run(), {});
+  assert.deepEqual(f.run({ hookEventName: 'Stop', terminationReason: 'NO_TOOL_CALL' }), {});
   assert.equal(f.state().usagePct, 95);
   assert.equal(f.state().requestedMode, undefined);
 });

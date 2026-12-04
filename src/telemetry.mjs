@@ -1,7 +1,8 @@
-import { closeSync, existsSync, fstatSync, openSync, readSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { resolveSharedGeminiBaseDir, resolveSharedSidecarDataDir } from '../sidecars/panel/backend/bridge-paths.mjs';
 import { positiveInteger, readJson } from './config.mjs';
 
 const CHECKPOINT_TYPES = new Set(['CHECKPOINT', 'CORTEX_STEP_TYPE_CHECKPOINT']);
@@ -9,10 +10,29 @@ const COUNTERS = ['input_tokens', 'cache_read_tokens', 'output_tokens', 'respons
 const CHUNK_SIZE = 32 * 1024;
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
+function leasedUsageData(geminiBase) {
+  if (process.env.ANTIGRAVITY_LS_ADDRESS?.trim() === 'test.invalid') return undefined;
+  const explicitLease = process.env.USAGE_MONITOR_BRIDGE_LEASE_FILE?.trim();
+  // Use the same scope normalization and filename as the Usage Monitor bridge.
+  const scope = process.platform === 'win32'
+    ? geminiBase.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+    : geminiBase.trim().replace(/\/+$/, '') || '/';
+  const hash = createHash('sha256').update(scope || 'default').digest('hex').slice(0, 12);
+  const path = explicitLease || join(tmpdir(), 'antigravity-usage-monitor-lease-' + hash + '.json');
+  try {
+    const lease = JSON.parse(readFileSync(path, 'utf8'));
+    const candidate = String(lease?.sidecarDataDir || (lease?.role === 'sidecar' ? lease.dataDir : '') || '').trim();
+    return candidate && existsSync(candidate) ? candidate : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function findUsageData() {
-  const sidecarRoot = join(resolveSharedGeminiBaseDir(), 'antigravity', 'sidecar_data');
+  const geminiBase = process.env.ANTIGRAVITY_GEMINI_DIR?.trim() || join(homedir(), '.gemini');
+  const sidecarRoot = join(geminiBase, 'antigravity', 'sidecar_data');
   const candidates = [
-    resolveSharedSidecarDataDir(),
+    leasedUsageData(geminiBase),
     join(sidecarRoot, basename(process.env.PLUGIN_ROOT || PLUGIN_ROOT), 'panel', 'data'),
     join(sidecarRoot, 'usage-monitor', 'panel', 'data'),
     process.env.PLUGIN_DATA,

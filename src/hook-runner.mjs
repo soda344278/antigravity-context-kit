@@ -5,8 +5,14 @@ import { readTranscript, resolveLimit } from './telemetry.mjs';
 
 const EVENTS = new Set(['PreInvocation', 'PostInvocation', 'Stop']);
 
-function injection(systemMessage, userMarkdown) {
-  return { injectSteps: [{ systemMessage: { systemMessage, metadata: { user_markdown: userMarkdown } } }] };
+function injection(systemMessage) {
+  return { injectSteps: [{ systemMessage: { systemMessage } }] };
+}
+
+function resetRequestedModes(state) {
+  state.requestedMode = null;
+  state.invocationRequestedMode = null;
+  state.stopRequestedMode = null;
 }
 
 function handoffInstructions(mode, id, usage) {
@@ -36,7 +42,7 @@ export function runHook(input, { env = process.env, dataDir = dataDirectory(env)
       if (previous.transcriptPath && previous.transcriptPath !== input.transcriptPath) {
         state.stepIndex = null;
         state.warned = false;
-        state.requestedMode = null;
+        resetRequestedModes(state);
       }
       state.transcriptPath = input.transcriptPath;
     }
@@ -45,7 +51,7 @@ export function runHook(input, { env = process.env, dataDir = dataDirectory(env)
     let result = {};
     if (config.mode === 'off') {
       state.warned = false;
-      state.requestedMode = null;
+      resetRequestedModes(state);
     } else {
       const sample = readTranscript(state.transcriptPath, state.stepIndex);
       if (sample) result = observeSample(sample, state, { id, event, config, dataDir, usageData });
@@ -61,7 +67,7 @@ function observeSample(sample, state, { id, event, config, dataDir, usageData })
   if (Object.hasOwn(sample, 'checkpointIndex') ||
       (Number.isInteger(state.stepIndex) && sample.stepIndex < state.stepIndex)) {
     state.warned = false;
-    state.requestedMode = null;
+    resetRequestedModes(state);
   }
   state.stepIndex = sample.stepIndex ?? sample.checkpointIndex;
   state.usedTokens = sample.usedTokens ?? null;
@@ -72,20 +78,22 @@ function observeSample(sample, state, { id, event, config, dataDir, usageData })
   if (state.usagePct === null) return {};
   const { usagePct } = state;
   if (usagePct < config.warnPct) state.warned = false;
-  if (usagePct < config.thresholdPct) state.requestedMode = null;
+  if (usagePct < config.thresholdPct) resetRequestedModes(state);
   const usage = `${usagePct.toFixed(1)}% (${state.usedTokens}/${state.limitTokens} tokens)`;
   if (usagePct >= config.thresholdPct) {
-    if (state.requestedMode === config.mode || chainDepth(dataDir, id) >= config.maxChainDepth ||
+    const requestKey = event === 'Stop' ? 'stopRequestedMode' : 'invocationRequestedMode';
+    if (state[requestKey] === config.mode || chainDepth(dataDir, id) >= config.maxChainDepth ||
         readJson(handoffPath(dataDir, id), null)) return {};
+    state[requestKey] = config.mode;
     state.requestedMode = config.mode;
     state.warned = true;
     const reason = handoffInstructions(config.mode, id, usage);
     if (event === 'Stop') return { decision: 'continue', reason };
-    return injection(reason, `Context Handoff · ${usage}`);
+    return injection(reason);
   }
   if (event !== 'Stop' && usagePct >= config.warnPct && !state.warned) {
     state.warned = true;
-    return injection(`Context Handoff: active context usage is ${usage}. Continue the current task and keep track of decisions and pending work.`, `Context Handoff · ${usage}`);
+    return injection(`Context Handoff: active context usage is ${usage}. Continue the current task and keep track of decisions and pending work.`);
   }
   return {};
 }
