@@ -109,7 +109,7 @@ async function respond(message, context) {
       result = {
         protocolVersion: VERSIONS.has(params?.protocolVersion) ? params.protocolVersion : '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'context-handoff', version: '1.0.0' },
+        serverInfo: { name: 'context-handoff', version: '2.0.0' },
       };
       break;
     case 'ping':

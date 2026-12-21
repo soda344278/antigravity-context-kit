@@ -1,7 +1,7 @@
 {
   "name": "antigravity-context-kit",
   "displayName": "Antigravity Context Kit",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "在 Antigravity 中监控用量与生成速度，并在上下文用量达到 85% 时自动交接会话。",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/soda344278/antigravity-context-kit",

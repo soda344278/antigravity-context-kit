@@ -123,7 +123,7 @@ test('NDJSON initializes the MCP server and lists its tools without replying to 
   assert.deepEqual(initialized, {
     jsonrpc: '2.0', id: 1, result: {
       protocolVersion: '2025-11-25', capabilities: { tools: {} },
-      serverInfo: { name: 'context-handoff', version: '1.0.0' },
+      serverInfo: { name: 'context-handoff', version: '2.0.0' },
     },
   });
   assert.equal(listed.jsonrpc, '2.0');

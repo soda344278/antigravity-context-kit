@@ -23,7 +23,6 @@ import {
   PLUGIN_ROOT,
   REMOTE_CATALOG_CACHE_FILE,
   cloudSyncState,
-  detectCustomGitForkRepo,
   loadJson,
   pluginUpdateState,
 } from './config.mjs';
@@ -197,6 +196,23 @@ export function readInstalledPluginVersion() {
   const ver = typeof manifest?.version === 'string' ? manifest.version.trim() : '';
   return isValidSemver(ver) ? ver.replace(/^v/i, '') : '1.4.4';
 }
+
+// 云端目录只提供计价数据，插件发布地址始终来自本包清单。
+function readBundleRepository() {
+  const { repository } = loadJson(PLUGIN_MANIFEST_FILE, null) ?? {};
+  const url = typeof repository === 'string'
+    ? repository.trim().replace(/\/+$/, '').replace(/\.git$/i, '')
+    : '';
+  const match = /^https:\/\/github\.com\/([a-z0-9-]+\/[a-z0-9_-][a-z0-9_.-]*)$/i.exec(url);
+  if (!match || match[1].toLowerCase() === OFFICIAL_GITHUB_REPO.toLowerCase()) {
+    return 'https://github.com/soda344278/antigravity-context-kit';
+  }
+  return url;
+}
+
+const bundleRepoUrl = readBundleRepository();
+const bundleReleaseUrl = `${bundleRepoUrl}/releases/latest`;
+const bundleDownloadUrl = `${bundleRepoUrl}/archive/refs/heads/main.zip`;
 
 function normalizeModelFamily(rawFamily) {
   const f = String(rawFamily || '').trim();
@@ -379,9 +395,8 @@ export function sanitizeCatalogPayload(raw) {
 /**
  * 按「随包本地目录 -> 云端缓存（按 `updatedAt` 新旧自动裁决优先级）」合并重建内存价格表。
  */
-export function rebuildActiveCatalog() {
+export function rebuildActiveCatalog(remoteRaw = loadJson(REMOTE_CATALOG_CACHE_FILE, null)) {
   const localRaw = loadJson(LOCAL_CATALOG_FILE, null);
-  const remoteRaw = loadJson(REMOTE_CATALOG_CACHE_FILE, null);
   const localCat = sanitizeCatalogPayload(localRaw);
   const remoteCat = sanitizeCatalogPayload(remoteRaw);
 
@@ -407,18 +422,6 @@ export function rebuildActiveCatalog() {
   let catalogVersion = 'builtin';
   let updatedAt = null;
   const installedVersion = readInstalledPluginVersion();
-  const customForkRepo = detectCustomGitForkRepo();
-  const customForkPrefix = customForkRepo ? `/${customForkRepo.toLowerCase()}` : '';
-  let latestPluginVersion = installedVersion;
-  let releaseUrl = customForkRepo
-    ? `https://github.com/${customForkRepo}/releases/latest`
-    : DEFAULT_RELEASE_URL;
-  let downloadUrl = customForkRepo
-    ? `https://github.com/${customForkRepo}/releases/latest/download/usage-monitor.zip`
-    : DEFAULT_DOWNLOAD_URL;
-  let archiveFallbackUrl = customForkRepo
-    ? `https://codeload.github.com/${customForkRepo}/zip/refs/heads/main`
-    : DEFAULT_ARCHIVE_FALLBACK_URL;
 
   for (const { kind, cat } of layers) {
     for (const [pk, pv] of Object.entries(cat.pricing)) {
@@ -434,24 +437,6 @@ export function rebuildActiveCatalog() {
     }
     if (cat.catalogVersion) catalogVersion = cat.catalogVersion;
     if (cat.updatedAt) updatedAt = cat.updatedAt;
-    const isFromCustomFork = Boolean(
-      customForkPrefix &&
-        typeof cat.sourceUrl === 'string' &&
-        cat.sourceUrl.toLowerCase().includes(customForkPrefix)
-    );
-    const shouldAcceptCatalogReleaseMeta = !customForkRepo || isFromCustomFork;
-    if (shouldAcceptCatalogReleaseMeta && cat.latestPluginVersion) {
-      // 以当前更高优先级层的 latestPluginVersion 为准，但永不低于本地已安装版本；自定义 Fork 忽略上游版本号
-      latestPluginVersion =
-        compareSemver(cat.latestPluginVersion, installedVersion) > 0
-          ? cat.latestPluginVersion
-          : installedVersion;
-    }
-    if (shouldAcceptCatalogReleaseMeta) {
-      if (cat.hasReleaseUrl) releaseUrl = cat.releaseUrl;
-      if (cat.hasDownloadUrl) downloadUrl = cat.downloadUrl;
-      if (cat.hasArchiveFallbackUrl) archiveFallbackUrl = cat.archiveFallbackUrl;
-    }
   }
 
   for (const k of Object.keys(MODEL_PRICING)) delete MODEL_PRICING[k];
@@ -476,10 +461,10 @@ export function rebuildActiveCatalog() {
   cloudSyncState.updatedAt = updatedAt;
   cloudSyncState.fetchedAtMs = remoteCat?.fetchedAtMs || cloudSyncState.fetchedAtMs || 0;
   cloudSyncState.sourceUrl = remoteCat?.sourceUrl || cloudSyncState.sourceUrl || '';
-  cloudSyncState.latestPluginVersion = latestPluginVersion;
-  cloudSyncState.releaseUrl = releaseUrl;
-  cloudSyncState.downloadUrl = downloadUrl;
-  cloudSyncState.archiveFallbackUrl = archiveFallbackUrl;
+  cloudSyncState.latestPluginVersion = installedVersion;
+  cloudSyncState.releaseUrl = bundleReleaseUrl;
+  cloudSyncState.downloadUrl = bundleDownloadUrl;
+  cloudSyncState.archiveFallbackUrl = bundleDownloadUrl;
 }
 
 // 模块初始化时立即构建一次当前生效的价格目录
@@ -490,17 +475,13 @@ rebuildActiveCatalog();
  */
 export function getCloudStatus() {
   const currentPluginVersion = readInstalledPluginVersion();
-  const rawLatest = cloudSyncState.latestPluginVersion || currentPluginVersion;
-  const latestPluginVersion =
-    compareSemver(rawLatest, currentPluginVersion) > 0 ? rawLatest : currentPluginVersion;
-  const updateAvailable = compareSemver(latestPluginVersion, currentPluginVersion) > 0;
   return {
     currentPluginVersion,
-    latestPluginVersion,
-    updateAvailable,
+    latestPluginVersion: currentPluginVersion,
+    updateAvailable: false,
     installMode: existsSync(join(PLUGIN_ROOT, '.git')) ? 'git' : 'zip',
-    releaseUrl: cloudSyncState.releaseUrl || DEFAULT_RELEASE_URL,
-    downloadUrl: cloudSyncState.downloadUrl || DEFAULT_DOWNLOAD_URL,
+    releaseUrl: bundleReleaseUrl,
+    downloadUrl: bundleDownloadUrl,
     catalogVersion: cloudSyncState.catalogVersion || 'builtin',
     catalogUpdatedAt: cloudSyncState.updatedAt || null,
     lastSyncedAtMs: cloudSyncState.fetchedAtMs || 0,
