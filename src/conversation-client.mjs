@@ -3,12 +3,14 @@ import { request } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  acquireLock, chainDepth, handoffPath, lineage, loadConfig, readJson, statePath, writeJson,
+  acquireLock, chainDepth, conversationKey, handoffPath, lineage, loadConfig, readJson, statePath, writeJson,
 } from './config.mjs';
 
 const SERVICE = '/product.v1.ConversationService/';
 const MAX_ARCHIVE_BYTES = 128 * 1024;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
+const SANDBOX_HINT = ' 如在终端沙箱中被拦截，请请求用户在沙箱外运行命令，或重启 Antigravity 以启用 MCP 工具（handoff_create_continuation）。';
+const BLOCKED = /not allowed for HTTP|sandbox|EACCES|EPERM|forbidden/i;
 
 function text(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -31,10 +33,12 @@ function lsEndpoint(env) {
 
 function call({ endpoint, token }, method, value) {
   const body = JSON.stringify(value);
+  const brief = value => String(value || '').replaceAll(token, '[redacted]')
+    .replace(/\s+/g, ' ').trim().replaceAll(token, '[redacted]').slice(0, 200);
   return new Promise((resolve, reject) => {
     const req = request(new URL(SERVICE + method, endpoint), {
       method: 'POST',
-      signal: AbortSignal.timeout(method === 'GetConversation' ? 2500 : 10000),
+      signal: AbortSignal.timeout(method === 'CreateConversation' ? 30000 : 5000),
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(body),
@@ -44,31 +48,40 @@ function call({ endpoint, token }, method, value) {
     }, res => {
       const chunks = [];
       let bytes = 0;
-      res.on('error', () => reject(new Error('ConversationService response was interrupted.')));
+      const failed = res.statusCode < 200 || res.statusCode >= 300;
+      function httpError(detail) {
+        const hint = res.statusCode === 403 || BLOCKED.test(detail) ? SANDBOX_HINT : '';
+        const error = new Error(`ConversationService ${method} returned HTTP ${res.statusCode}. ${brief(detail)}${hint}`);
+        error.httpStatus = res.statusCode;
+        error.rejected = [400, 401, 403, 404, 405, 415, 422, 429].includes(res.statusCode);
+        return error;
+      }
+      res.on('error', () => reject(failed ? httpError('Response interrupted.') : new Error('ConversationService response was interrupted.')));
       res.on('data', chunk => {
         bytes += chunk.length;
         if (bytes > MAX_RESPONSE_BYTES) {
-          reject(new Error('ConversationService response exceeded its size limit.'));
+          reject(failed ? httpError('Response exceeded its size limit.') : new Error('ConversationService response exceeded its size limit.'));
           res.destroy();
         } else chunks.push(chunk);
       });
       res.on('end', () => {
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          const error = new Error(`ConversationService ${method} returned HTTP ${res.statusCode}.`);
-          error.rejected = [400, 401, 403, 404, 405, 415, 422, 429].includes(res.statusCode);
-          reject(error);
-          return;
-        }
+        const response = Buffer.concat(chunks).toString('utf8');
+        if (failed) return reject(httpError(response));
         try {
-          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          resolve(JSON.parse(response));
         } catch {
           reject(new Error('ConversationService returned invalid JSON.'));
         }
       });
     });
     req.on('error', error => {
-      const safe = new Error('ConversationService request failed or timed out.');
-      safe.rejected = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(error.code);
+      const code = brief(error.code || error.name);
+      const message = String(error.message || '');
+      const hint = code === 'ECONNREFUSED' || BLOCKED.test(code) || BLOCKED.test(message) ? SANDBOX_HINT : '';
+      const safe = new Error(`ConversationService ${method} failed (${code}): ${brief(message)}${hint}`);
+      safe.code = code;
+      safe.rejected = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EACCES', 'EPERM'].includes(error.code) ||
+        /not allowed for HTTP|EACCES|EPERM/i.test(message);
       reject(safe);
     });
     req.end(body);
@@ -120,6 +133,8 @@ function prepareHandoff({ dataDir, id, args, state, metadataPath, archive, env }
   if (title.length > 200) throw new Error('The title must be at most 200 characters.');
   rejectSecret(summary, env);
   rejectSecret(title, env);
+  rejectSecret(id, env);
+  rejectSecret(text(state.modelName), env);
   saveArchive(archive, summary + '\n');
   const record = { status: 'pending', sourceId: id, model: state.modelName, title, confirmed: args.confirmed === true, depth: chainDepth(dataDir, id) + 1 };
   writeJson(metadataPath, record);
@@ -153,6 +168,42 @@ async function finish(dataDir, record, archive) {
   return { conversationId: record.conversationId, projectId: record.projectId, depth: record.depth, archivePath: archive };
 }
 
+async function recoverCreation(record, id, env, archive, metadataPath) {
+  const { creatingAt, creatingTitle, creatingProjectId, ...base } = record;
+  let list;
+  let detail = '';
+  try {
+    const ls = lsEndpoint(env);
+    if (ls) {
+      const result = await call(ls, 'ListConversations', creatingProjectId ? { projectId: creatingProjectId } : {});
+      list = result?.conversations || result?.items;
+    }
+  } catch (error) {
+    detail = error.message;
+  }
+  if (!Array.isArray(list)) {
+    throw new Error(`The previous creation outcome${creatingAt ? ' at ' + creatingAt : ''} could not be verified automatically. ` +
+      `Retry when ConversationService is reachable. Check the project for an existing continuation. ` +
+      `Only if none exists, remove ${metadataPath} and resubmit the summary. Archive: ${archive}. ${detail}`);
+  }
+  const title = creatingTitle || record.title;
+  const start = Date.parse(creatingAt);
+  const match = list.find(c => {
+    if (!text(c?.id) || text(c.id) === id || !Array.isArray(c.tags) || !c.tags.includes('context-handoff')) return false;
+    if (creatingProjectId && c.projectId && c.projectId !== creatingProjectId) return false;
+    if (title && c.title && c.title !== title) return false;
+    const created = Date.parse(c.createTime || c.createdAt);
+    return !Number.isFinite(start) || !Number.isFinite(created) || created >= start - 60000;
+  });
+  if (!match) return { ...base, status: 'pending' };
+  const conversationId = text(match.id);
+  const projectId = text(match.projectId) || creatingProjectId || '';
+  rejectSecret(conversationId, env);
+  rejectSecret(projectId, env);
+  conversationKey(conversationId);
+  return { ...base, status: 'completed', conversationId, projectId };
+}
+
 export async function createContinuation({
   dataDir, id, args, fromArchive = false, env = process.env,
   pluginRoot = join(dirname(fileURLToPath(import.meta.url)), '..'),
@@ -164,10 +215,12 @@ export async function createContinuation({
   try {
     let record = readJson(metadataPath, null);
     if (record?.status === 'completed') return await finish(dataDir, record, archive);
-    if (record?.status === 'creating') {
-      throw new Error(`The previous creation outcome is unknown. Check the project for an existing continuation. Archive: ${archive}`);
-    }
     if (fromArchive && (!record || record.sourceId !== id)) throw new Error('No matching pending handoff was found.');
+    if (record?.status === 'creating') {
+      record = await recoverCreation(record, id, env, archive, metadataPath);
+      writeJson(metadataPath, record);
+      if (record.status === 'completed') return await finish(dataDir, record, archive);
+    }
     const config = loadConfig(dataDir);
     const state = readJson(statePath(dataDir, id), {});
     if (config.mode === 'off') throw new Error('Context Handoff is off.');
@@ -207,11 +260,16 @@ export async function createContinuation({
       ...(record.model ? { model: record.model } : {}),
       prompt: [{ text: `Resume the existing task in this project using the handoff below. Verify the current workspace before acting and continue from the next actionable step.\n\n${summary}` }],
     };
-    writeJson(metadataPath, { ...record, status: 'creating' });
+    rejectSecret(title, env);
+    rejectSecret(projectId, env);
+    writeJson(metadataPath, {
+      ...record, status: 'creating', creatingAt: new Date().toISOString(), creatingTitle: title, creatingProjectId: projectId,
+    });
     let conversationId;
     try {
       const result = await call(ls, 'CreateConversation', body);
       conversationId = text(result?.conversation?.id);
+      rejectSecret(conversationId, env);
       if (!conversationId || conversationId === id) throw new Error('ConversationService did not return a distinct continuation ID.');
       statePath(dataDir, conversationId);
     } catch (error) {

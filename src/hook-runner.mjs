@@ -19,7 +19,7 @@ function handoffInstructions(mode, id, usage) {
   const action = mode === 'confirm'
     ? 'Ask the user for explicit confirmation in a normal reply and wait. If they approve, follow the context-handoff skill and pass confirmed: true. If they decline, continue in the current conversation.'
     : 'Follow the context-handoff skill now and create a continuation.';
-  return `Context Handoff: active context usage is ${usage}. ${action} Use handoff_create_continuation with conversationId "${id}" and a structured summary in Markdown covering the goal, constraints, completed work and verification, current state, and next steps. If the tool returns needsCliFallback, execute the supplied command once in the agent shell. Report the new conversation ID only after creation succeeds.`;
+  return `Context Handoff: active context usage is ${usage}. ${action} Use handoff_create_continuation with conversationId "${id}" and a structured summary in Markdown covering the goal, constraints, completed work and verification, current state, and next steps. For needsCliFallback, run the supplied command once in the agent shell. If the tool is unavailable, follow the context-handoff skill to run scripts/relay-cli.mjs with --summary-file or --stdin. If local ports are blocked, request one rerun outside the sandbox. Report the new conversation ID only after creation succeeds.`;
 }
 
 export function runHook(input, { env = process.env, dataDir = dataDirectory(env), usageData } = {}) {

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, globalAgent } from 'node:http';
+import { runRelay } from '../scripts/relay-cli.mjs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -60,7 +61,7 @@ async function callTool(env, name, args = {}) {
   return { payload: JSON.parse(result.content[0].text), isError: result.isError ?? false };
 }
 
-async function mockConversationService(t) {
+async function mockConversationService(t, respond) {
   const requests = [];
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -70,6 +71,8 @@ async function mockConversationService(t) {
       body: Buffer.concat(chunks).toString('utf8'),
     });
     res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Connection', 'close');
+    if (respond?.(req.url.slice(service.length), res)) return;
     if (req.url === service + 'GetConversation') {
       res.end(JSON.stringify({ conversation: original }));
     } else if (req.url === service + 'CreateConversation') {
@@ -235,4 +238,167 @@ test('the MCP fallback saves a pending handoff that relay-cli completes from the
   assert.equal(readJson(metadata, null).status, 'completed');
   assert.deepEqual(lineage(dataDir), { [continuationId]: { parentId: sourceId, depth: 1 } });
   assert.deepEqual(readFileSync(sourceState), sourceBytes);
+});
+
+function active(t) {
+  const { dataDir, env } = fixture(t);
+  writeJson(statePath(dataDir, sourceId), { requestedMode: 'auto', usagePct: 95, modelName: 'example' });
+  const metadata = handoffPath(dataDir, sourceId);
+  return { dataDir, env, metadata, record: () => readJson(metadata, null) };
+}
+
+test('transport errors preserve safe codes, redact credentials and distinguish uncertain outcomes', async t => {
+  const connect = globalAgent.createConnection;
+  t.after(() => { globalAgent.createConnection = connect; });
+  for (const code of ['EACCES', 'EPERM', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNRESET', 'AbortError', 'TimeoutError', 'blocked']) {
+    const f = active(t);
+    const message = code === 'blocked' ? 'not allowed for HTTP' : 'connection failed';
+    globalAgent.createConnection = (_, callback) => {
+      const error = new Error(message + '\n' + csrfToken);
+      if (code.endsWith('Error')) error.name = code;
+      else error.code = code;
+      process.nextTick(callback, error);
+    };
+    const env = { ...f.env, ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1', ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+      ANTIGRAVITY_CONVERSATION_ID: sourceId, ANTIGRAVITY_PROJECT_ID: original.projectId };
+    const rejected = !['ECONNRESET', 'AbortError', 'TimeoutError'].includes(code);
+    await assert.rejects(runRelay(['--stdin'], env, summary), error => {
+      assert.equal(error.code, code);
+      assert.equal(error.rejected, rejected);
+      assert.ok(error.message.includes(message) && error.message.includes(code));
+      assert.doesNotMatch(error.stack, new RegExp(csrfToken));
+      assert.doesNotMatch(error.message, /[\r\n]/);
+      if (['EACCES', 'EPERM', 'ECONNREFUSED', 'blocked'].includes(code)) assert.match(error.message, /沙箱外.*handoff_create_continuation/);
+      return true;
+    });
+    assert.equal(f.record().status, rejected ? 'pending' : 'creating');
+    assert.equal(Boolean(f.record().creatingAt), !rejected);
+  }
+});
+
+test('HTTP rejection retains status, bounded redacted detail and sandbox guidance', async t => {
+  const f = active(t);
+  const mock = await mockConversationService(t, (method, res) => {
+    if (method !== 'CreateConversation') return;
+    res.statusCode = 403;
+    return res.end('not allowed for HTTP\r\n' + csrfToken + 'x'.repeat(500));
+  });
+  await assert.rejects(runRelay(['--stdin'], { ...f.env, ...mock.env }, summary), error => {
+    assert.equal(error.httpStatus, 403);
+    assert.equal(error.rejected, true);
+    assert.match(error.message, /HTTP 403.*not allowed for HTTP.*沙箱外.*handoff_create_continuation/);
+    assert.doesNotMatch(error.message, /fixture-csrf-token|[\r\n]|x{200}/);
+    return true;
+  });
+  assert.equal(f.record().status, 'pending');
+  assert.equal(f.record().creatingAt, undefined);
+});
+
+test('unknown creation checks project, title, tag, source and time before committing lineage', async t => {
+  const f = active(t);
+  let list;
+  const mock = await mockConversationService(t, (method, res) => {
+    if (method === 'ListConversations') return res.end(JSON.stringify(list));
+    if (method === 'CreateConversation') {
+      res.statusCode = 503;
+      return res.end('sandbox ' + csrfToken);
+    }
+  });
+  const env = { ...f.env, ...mock.env };
+  const retry = (params = env) => runRelay(['--stdin'], params, summary);
+  await assert.rejects(retry(), /HTTP 503.*sandbox.*沙箱外/);
+  const record = f.record();
+  assert.equal(record.status, 'creating');
+  assert.equal(record.creatingTitle, original.title + '（续接）');
+  assert.equal(record.creatingProjectId, original.projectId);
+  const start = Date.parse(record.creatingAt);
+  assert.ok(Number.isFinite(start));
+  list = { items: {} };
+  for (const params of [{ ...env, ANTIGRAVITY_LS_ADDRESS: '' }, env]) {
+    await assert.rejects(retry(params), error => {
+      assert.match(error.message, /could not be verified automatically.*Retry.*existing continuation/);
+      assert.ok(error.message.includes(record.creatingAt) && error.message.includes(f.metadata.replace(/json$/, 'md')));
+      return true;
+    });
+    assert.deepEqual(f.record(), record);
+  }
+  const candidate = { tags: ['context-handoff'], projectId: original.projectId, title: record.creatingTitle };
+  list = { items: [
+    { ...candidate, id: sourceId }, { ...candidate, id: 'other', projectId: 'wrong' },
+    { ...candidate, id: 'untagged', tags: [] }, { ...candidate, id: 'wrong', title: 'different' },
+    { ...candidate, id: 'old', createTime: new Date(start - 60001).toISOString() },
+    { ...candidate, id: continuationId, createdAt: new Date(start - 60000).toISOString() },
+  ] };
+  assert.equal((await retry()).conversationId, continuationId);
+  assert.equal(f.record().status, 'completed');
+  assert.deepEqual(lineage(f.dataDir)[continuationId], { parentId: sourceId, depth: 1 });
+  assert.deepEqual(mock.requests.slice(2).map(r => [r.path, JSON.parse(r.body)]),
+    Array(2).fill([service + 'ListConversations', { projectId: original.projectId }]));
+});
+
+test('failed listing keeps creating, valid empty listing retries from archive once', async t => {
+  const f = active(t);
+  const pending = await runRelay(['--stdin'], { ...f.env, ANTIGRAVITY_CONVERSATION_ID: sourceId }, summary);
+  writeJson(f.metadata, { ...f.record(), status: 'creating', creatingTitle: 'legacy' });
+  let available = false;
+  const mock = await mockConversationService(t, (method, res) => {
+    if (method !== 'ListConversations') return;
+    res.statusCode = available ? 200 : 403;
+    return res.end('{"conversations":[]}');
+  });
+  const retry = () => runRelay(['--archive', pending.archivePath], mock.env);
+  await assert.rejects(retry(), /existing continuation.*HTTP 403/);
+  assert.equal(f.record().status, 'creating');
+  available = true;
+  assert.equal((await retry()).conversationId, continuationId);
+  assert.equal(f.record().creatingTitle, undefined);
+  assert.deepEqual(JSON.parse(mock.requests[0].body), {});
+  assertContinuationRequests(mock.requests.slice(2), original.title + '（续接）');
+});
+
+test('standalone file relay enforces shell ownership and confirmation, honors explicit data directory', async t => {
+  const f = active(t);
+  const mock = await mockConversationService(t);
+  const file = join(f.dataDir, 'handoff summary.md');
+  writeFileSync(file, summary);
+  updateConfig(f.dataDir, { mode: 'confirm' });
+  writeJson(statePath(f.dataDir, sourceId), { requestedMode: 'confirm', usagePct: 95, modelName: 'example' });
+  const args = ['--summary-file', file, '--data-dir', f.dataDir, '--title', '续接'];
+  await assert.rejects(runRelay([...args, '--conversation-id', 'wrong'], mock.env), /does not belong/);
+  await assert.rejects(runRelay(args, mock.env), /Ask the user to confirm/);
+  const env = { ...mock.env, PLUGIN_DATA: join(f.dataDir, 'unused') };
+  delete env.ANTIGRAVITY_CONVERSATION_ID;
+  const output = await runNode([relayScript, ...args, '--conversation-id', sourceId, '--confirmed'], env);
+  assert.equal(JSON.parse(output).conversationId, continuationId);
+  assertContinuationRequests(mock.requests, '续接');
+});
+
+test('standalone relay rejects credentials before archiving and redacts file errors', async t => {
+  const f = active(t);
+  const env = { ...f.env, ANTIGRAVITY_CONVERSATION_ID: sourceId, ANTIGRAVITY_CSRF_TOKEN: csrfToken };
+  const output = await runNode([relayScript, '--stdin'], env, summary + csrfToken, 1);
+  assert.match(output, /Remove the language server credential/);
+  assert.ok(!output.includes(csrfToken));
+  assert.equal(f.record(), null);
+  assert.equal(existsSync(f.metadata.replace(/json$/, 'md')), false);
+  const missing = await runNode([relayScript, '--summary-file', join(f.dataDir, csrfToken)], env, '', 1);
+  assert.ok(!missing.includes(csrfToken));
+});
+
+test('standalone stdin reads UTF-8 and discovers plugin data by manifest name', async t => {
+  const { dataDir } = fixture(t);
+  const mock = await mockConversationService(t);
+  const root = join(dataDir, 'plugin');
+  writeJson(join(root, 'plugin.json'), { name: 'test-plugin' });
+  const discovered = join(dataDir, '.gemini', 'antigravity', 'plugin_data', 'test-plugin');
+  const env = { ...mock.env, HOME: dataDir, USERPROFILE: dataDir, PLUGIN_ROOT: root };
+  for (const [dir, flags] of [[discovered, ['--stdin']], [join(root, '.data'), ['--summary-file', '-']]]) {
+    writeJson(statePath(dir, sourceId), { requestedMode: 'auto', usagePct: 95 });
+    const input = '# 继续任务';
+    const output = await runNode([relayScript, ...flags], env, input);
+    const result = JSON.parse(output);
+    assert.equal(result.conversationId, continuationId);
+    assert.equal(result.archivePath, handoffPath(dir, sourceId).replace(/json$/, 'md'));
+    assert.equal(readFileSync(result.archivePath, 'utf8'), input + '\n');
+  }
 });
